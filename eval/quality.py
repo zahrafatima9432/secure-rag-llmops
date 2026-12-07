@@ -19,7 +19,6 @@ import statistics
 from collections import defaultdict
 
 import yaml
-
 from common import ROOT, md_table, save  # noqa: E402  (sets sys.path)
 
 from secure_rag.config import get_settings

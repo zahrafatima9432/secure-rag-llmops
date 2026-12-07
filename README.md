@@ -1,5 +1,9 @@
 # secure-rag
 
+**Live demo:** _add your URL here after the first deploy_ · **Stack:** FastAPI · Postgres 17 + pgvector (RLS) · bge embeddings + reranker · Groq · Docker · GitHub Actions → GHCR → VM · Langfuse · Prometheus + Grafana
+
+> This repo takes [secure-rag](https://github.com/zahrafatima9432/secure-rag) (the permission-aware RAG design and its evals) and runs it as a production service: Docker, CI/CD to GHCR and a VM, Langfuse tracing, Prometheus/Grafana metrics, rate limits, cost tracking and load tests. See [Operations](#operations-deployment-tracing-metrics-cost) for what was added.
+
 **Permission-aware, multi-tenant RAG.** Every chunk inherits its document's tenant and access groups. Postgres row-level security filters retrieval by the caller's identity *before* anything reaches the LLM, and an append-only, hash-chained audit log records exactly what was retrieved for whom.
 
 This is the problem every company hits the moment RAG touches internal data. HR's salary bands, the board's acquisition memo and the engineering runbook all live in the same index, and a single missing `WHERE` clause turns the assistant into a data leak.
@@ -58,9 +62,21 @@ The corpus is small (each user can read 1–5 documents), so hit@5 is an easy ba
 
 **The eval caught a real revocation.** One run showed Bob (HR) failing to find the salary bands. That was because an earlier `revoke acme/hr-salary-bands hr` demo had never been followed by its `grant`. Bob had genuinely lost access, and retrieval correctly stopped returning the document. After `grant`, he was back to 1.00.
 
-### 4. Test suite: 38 tests against a real Postgres
+### 4. Running it as a service: latency, cost and cache under load
 
-The security properties live in Postgres, so the tests don't mock it. `pytest` covers RLS, leakage, the audit chain, cache scoping, and auth/API. It runs in about 5–8 seconds with dependency-free stand-in models, and runs in CI on every push.
+`loadtest/run.py` drives `/query` with Locust (simulated employees asking allowed and forbidden questions from the gold set) and reads cost and cache numbers back from the service's own Prometheus counters, so they are what the service actually spent rather than an estimate.
+
+| run | where | users | requests | errors | p50 | p95 | cache hit | $ / 1k queries | $ / 1k uncached |
+|---|---|---|---|---|---|---|---|---|---|
+| bge + reranker, mock LLM (pipeline only) | _fill in_ | 20 | | | | | | $0 | $0 |
+| bge + reranker, mock LLM, cache off | _fill in_ | 20 | | | | | 0% | $0 | $0 |
+| bge + reranker, Groq gpt-oss-120b | _fill in_ | | | | | | | | |
+
+*Numbers are filled in from `loadtest/results/RESULTS.md` after running on real hardware; see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#load-test). Cost uses Groq's list price for gpt-oss-120b ($0.33 in / $0.71 out per 1M tokens as of Dec 2026), set in `.env` so a price change is a config edit.*
+
+### 5. Test suite: 58 tests against a real Postgres
+
+The security properties live in Postgres, so the tests don't mock it. `pytest` covers RLS, leakage, the audit chain, cache scoping, auth/API, and the operations layer: health and readiness, metrics, structured logs, trace spans (including the real Langfuse SDK against a fake ingestion endpoint), cost accounting, Groq 429 handling, the daily token budget, per-user rate limits, API keys and demo mode. It runs in about 5–8 seconds with dependency-free stand-in models, and runs in CI on every push.
 
 ---
 
@@ -93,6 +109,66 @@ flowchart LR
 4. `append_audit()` writes the audit row **inside the same transaction**. It re-validates every chunk id against the current ACL and raises if any is unreadable, which aborts the request before generation.
 5. COMMIT. The audit record is now durable even if the LLM call fails, and no DB connection is held open during a slow model call.
 6. The generator sees only the chunks that were just audited.
+
+---
+
+## Operations: deployment, tracing, metrics, cost
+
+```mermaid
+flowchart LR
+    B[Browser / client] -->|HTTPS| CADDY[Caddy<br/>auto-TLS]
+    CADDY --> API
+
+    subgraph VM["One VM · docker compose"]
+        API["api (FastAPI, 1 worker)<br/>JWT or X-API-Key · rate limit · budget"]
+        MIG["migrate (one-shot, admin role)<br/>schema · RLS · ingest"]
+        DB[(Postgres 17 + pgvector<br/>securerag + langfuse DBs)]
+        LF[Langfuse v2]
+        PROM[Prometheus<br/>+ alert rules]
+        GRAF[Grafana]
+        API -->|rag_app role| DB
+        MIG -->|admin role| DB
+        API -. traces, async .-> LF
+        LF --> DB
+        PROM -->|scrape /metrics| API
+        GRAF --> PROM
+    end
+
+    GH[GitHub Actions<br/>lint · pytest · build] -->|push image| GHCR[(GHCR)]
+    GH -->|ssh: pull + up -d| VM
+    GHCR --> VM
+```
+
+**What each request leaves behind**
+
+| signal | where | contents |
+|---|---|---|
+| response | client | answer, sources, `cached`, `latency_ms`, token usage and cost |
+| JSON log line | stdout | request id, tenant, user, auth method, status, outcome, audit id, doc ids, tokens, cost, latency. Never the question text |
+| trace | Langfuse | one trace per query: spans for `embed`, `cache.lookup`, `retrieve` (`dense`, `lexical`, `rerank`), `audit`, `generate`, plus a generation with model, tokens and cost |
+| metrics | Prometheus → Grafana | request rate by outcome, p50/p95/p99, p95 per pipeline stage, cost and tokens per tenant, cache hit rate, rate-limited requests |
+| audit row | Postgres | what was retrieved for whom, hash-chained (unchanged from the core design) |
+
+**Endpoints:** `/health` (liveness, no dependencies), `/ready` (models loaded and Postgres reachable as the app role; 503 otherwise), `/metrics`, `/config`, `/query`, `/me`, and in demo mode `/demo/users` + `/demo/token`. The web UI at `/` lets anyone pick a synthetic employee, ask questions, and try the suggested "leak" question that user must not be able to answer.
+
+**Design decisions for the operations layer**
+
+- **The API never gets admin credentials.** A one-shot `migrate` container runs schema, RLS and ingestion as the admin role and exits; the API container only has the least-privilege `rag_app` DSN. The compose file makes `ADMIN_DSN` empty for the API on purpose.
+- **Tracing can't break or slow a request.** The pipeline records spans into a plain in-process object; export to Langfuse happens after the answer is computed, through the SDK's background queue, inside a try/except. The same object feeds Prometheus and the log line, so the three never disagree.
+- **Traces default to hash-only.** Like the audit log, question and answer text leave the process only when `TRACE_CONTENT=true`. The demo turns it on because the corpus is synthetic; with real data you'd leave it off.
+- **Langfuse v2, self-hosted.** v2 is a single container on the Postgres that's already here. v3+ also needs ClickHouse, Redis and S3, which is a lot for a laptop or a free VM. The SDK is pinned to v2 to match; switching to Langfuse Cloud is three env vars.
+- **Abuse and quota protection for a public demo.** Per-principal rate limits on `/query` (slowapi, keyed by tenant + user), a separate per-IP limit on demo token minting, and a service-wide daily LLM token budget that returns 503 once spent. Groq 429s become a 503 with `Retry-After` instead of a 500.
+- **API keys for machine clients** are bound to one principal, stored as SHA-256 only, and resolved through a `SECURITY DEFINER` function, so the app role can't read the key table and a key can never carry more access than its user has.
+- **Prices are configuration.** Groq raised gpt-oss-120b's price on 1 Dec 2026, mid-build. Cost per token lives in `.env`, not in code.
+- **One worker, scale by containers.** The semantic cache, rate-limit counters and Prometheus counters are in-process. Running more uvicorn workers would split them; the next step is Redis for the cache and limiter.
+- **Metrics stay private.** Caddy returns 404 for `/metrics`; Prometheus scrapes the API over the internal Docker network. Langfuse, Grafana, Prometheus and Postgres bind to 127.0.0.1 and are reached through an SSH tunnel.
+
+### What broke during deployment
+
+1. **A bad LLM key showed up as a generic 500.** The first real query failed with "internal error". The JSON log line gave the cause (Groq returned `401 Unauthorized`), and it also showed the failure had been contained: retrieval stayed tenant-scoped, and the audit row was committed before generation. But the client only saw a 500. Upstream HTTP errors now map to `502` with the provider's status, and connection failures to `502 could not reach the LLM provider`. Each is counted as its own outcome in Prometheus, and a test covers the 401 case.
+2. **A stale Windows environment variable silently overrode `.env`.** The key in `.env` worked when called against Groq directly, but the container was still rejected. Comparing the key's length and last four characters (never the full key) between `.env` and the running container showed two different keys. A `GROQ_API_KEY` left in my Windows user environment from an earlier project was being used instead, because Docker Compose gives shell environment variables priority over `.env`. Fix: removed it, recreated the container (`up -d`, since `restart` keeps the old environment), and checked for any other overlapping variable names.
+3. **Health checks were counted as traffic.** With nobody using the demo, Grafana still showed a steady ~0.1 req/s of `200`s: Docker's healthcheck polling `/ready` every 10 s. That polluted the request rate and diluted the error rate, since every probe counted as a success. `/health`, `/ready` and `/metrics` are now excluded from HTTP metrics, with a test. In the same pass, the cache-hit and cost panels showed "No data" before the first cache hit instead of 0. Prometheus returns an empty result, not zero, for a series that doesn't exist yet, so those queries now fall back to `vector(0)`.
+4. **Every code edit re-downloaded PyTorch, and one download failed.** Rebuilding after a small fix died in the dependency step (`pip install ... exit code 2`). The Dockerfile copied `src/` before `pip install`, so any code change invalidated the cached ~2 GB dependency layer, and the rebuild had to fetch torch again over a flaky connection. Fix: dependencies now install against a stub package, so that layer depends only on `pyproject.toml`. A BuildKit pip cache mount keeps downloaded wheels across builds, and pip retries with a longer timeout. Code-only rebuilds now take seconds.
 
 ---
 
@@ -142,16 +218,39 @@ The fix was to make exactness structural. The ground-truth query orders by `(emb
 
 ## Quickstart
 
-Requires Docker and Python 3.10+.
+### Whole stack in Docker (one command)
+
+Requires Docker Desktop. First build downloads CPU PyTorch and the two bge models into the image (a few GB, 10–20 minutes once).
 
 ```bash
-git clone https://github.com/zahrafatima9432/secure-rag && cd secure-rag
+git clone https://github.com/zahrafatima9432/secure-rag-llmops && cd secure-rag-llmops
+cp .env.example .env            # Windows: copy .env.example .env
+#   set JWT_SECRET and GROQ_API_KEY (or GENERATOR=mock to run without a key)
+docker compose up -d --build
+docker compose logs -f api      # wait for "startup complete"
+```
+
+| | URL | login |
+|---|---|---|
+| demo UI + API | http://localhost:8000 (`/docs` for OpenAPI) | pick a user in the page |
+| Langfuse traces | http://localhost:3000 | `LANGFUSE_INIT_USER_EMAIL` / `_PASSWORD` from `.env` |
+| Grafana | http://localhost:3001 | anonymous view; admin / `GRAFANA_ADMIN_PASSWORD` |
+| Prometheus | http://localhost:9090 | |
+
+The CLI works inside the containers too. App-role commands run in `api`; admin commands (audit, grant/revoke, keys) run in the one-shot `migrate` image, the only one with admin credentials:
+
+```bash
+docker compose exec api python -m secure_rag.cli ask carol "What is the proposed price for Project Kestrel?"
+docker compose run --rm migrate python -m secure_rag.cli audit-verify
+```
+
+### Python on your machine (development)
+
+```bash
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -e ".[models,dev]"
-cp .env.example .env                                    # Windows: copy .env.example .env
-#   then set JWT_SECRET and GROQ_API_KEY (or GENERATOR=mock)
-
-docker compose up -d
+cp .env.example .env
+docker compose up -d db                                 # just Postgres
 python -m secure_rag.cli init-db
 python -m secure_rag.cli ingest
 ```
@@ -174,7 +273,7 @@ python -m secure_rag.cli audit-tail -n 5
 python -m secure_rag.cli audit-verify
 ```
 
-**API:**
+**API** (stop the `api` container first if it's running, since both use port 8000):
 
 ```bash
 uvicorn secure_rag.api:app --reload
@@ -192,6 +291,21 @@ python eval/filtered_recall.py     # HNSW + RLS selectivity experiment
 python eval/quality.py             # per-user retrieval quality + denied-question check
 ```
 
+**API keys and load test:**
+
+```bash
+python -m secure_rag.cli create-key carol --label reporting-bot   # prints srk_... once
+curl -s localhost:8000/me -H "X-API-Key: srk_..."
+python -m secure_rag.cli revoke-key <prefix>
+
+pip install -e ".[loadtest]"
+python loadtest/run.py --users 20 --duration 3m                  # needs RATE_LIMIT raised on the server
+```
+
+### Deploy
+
+Free/cheap VM + GitHub Actions: see **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)**. After one-time setup, every push to `main` runs lint and tests, builds the image, pushes it to GHCR and restarts the service on the VM.
+
 ---
 
 ## Repo layout
@@ -203,13 +317,22 @@ src/secure_rag/
   retrieval.py            dense + lexical + RRF + rerank; no filters by design
   service.py              scope → cache/retrieve → audit → commit → generate
   cache.py                permission-scoped semantic cache
-  auth.py, api.py         JWT → Principal, FastAPI
+  auth.py, apikeys.py     JWT → Principal; per-principal API keys
+  api.py                  FastAPI: health/ready/metrics, rate limits, budget, demo mode
+  observability.py        JSON logs, Prometheus metrics, request traces, Langfuse export, cost
+  static/index.html       demo UI
   ingest.py               corpus loader, chunker, ingestion
-  models.py               bge embedder/reranker, Groq; hash/mock stand-ins
+  models.py               bge embedder/reranker, Groq (usage + 429 handling); hash/mock stand-ins
   cli.py
 corpus/                   2 fictional tenants, 14 documents, 10 users, canaries
 eval/                     leakage, filtered_recall, quality + gold set
-tests/                    38 tests against real Postgres
+tests/                    58 tests against real Postgres
+loadtest/                 Locust scenario + runner that records p50/p95, cache and cost
+Dockerfile                multi-stage: CPU torch deps → baked models → slim non-root runtime
+docker-compose.yml        db, migrate, api, langfuse, prometheus, grafana
+docker-compose.prod.yml   GHCR image, Caddy HTTPS, private ports
+deploy/                   prometheus (+ alerts), grafana dashboard, Caddyfile, VM setup script
+.github/workflows/ci.yml  lint → test → build → push → deploy
 ```
 
 ## Limitations and next steps
@@ -217,6 +340,7 @@ tests/                    38 tests against real Postgres
 - **Classification levels** (public / internal / confidential), as an attribute-based layer on top of groups. This is the planned next stage.
 - Per-user ACLs, such as documents shared with named individuals. These would need `user_id` in the cache key.
 - Verify IdP tokens via JWKS (RS256) instead of the demo's shared-secret HS256.
-- Move the cache to Redis or pgvector with the same key structure, so it survives restarts and scales across workers.
+- Move the cache and rate-limit counters to Redis (same key structure), so they survive restarts and scale across workers and containers.
+- Put [semcache-router](https://github.com/zahrafatima9432/semcache-router) in front for cost-aware model routing, and report cache hit rate and cost saved in production.
 - Partition large tenants, or give them their own index, rather than relying on iterative scans alone.
 - The quality eval is intentionally small; retrieval quality at scale is covered in my [production RAG project](https://github.com/zahrafatima9432).

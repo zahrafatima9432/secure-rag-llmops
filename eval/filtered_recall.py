@@ -24,7 +24,6 @@ import statistics
 import time
 
 import numpy as np
-
 from common import md_table, save  # noqa: E402  (sets sys.path)
 
 from secure_rag.config import get_settings
