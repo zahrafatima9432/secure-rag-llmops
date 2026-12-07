@@ -1,13 +1,32 @@
+# Whole stack, one command:   docker compose up -d --build
+#
+#   api         http://localhost:8000   demo UI, /query, /metrics, /docs
+#   langfuse    http://localhost:3000   traces (login from .env: LANGFUSE_INIT_USER_*)
+#   grafana     http://localhost:3001   latency / cost / cache dashboard
+#   prometheus  http://localhost:9090   raw metrics + alert rules
+#   db          localhost:5434          Postgres 17 + pgvector (admin/admin by default)
+#
+# Settings come from .env (copy .env.example). Everything except the API binds
+# to 127.0.0.1, so on a server only the API (behind Caddy, see
+# docker-compose.prod.yml) is reachable from outside.
+
+x-app-env: &app-env
+  EMBEDDER: ${EMBEDDER:-bge}
+  RERANKER: ${RERANKER:-bge}
+  RAG_APP_PASSWORD: ${RAG_APP_PASSWORD:-rag_app_pw}
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
 services:
   db:
     # pgvector >= 0.8 is required for HNSW iterative index scans.
     image: pgvector/pgvector:pg17
+    restart: unless-stopped
     environment:
       POSTGRES_USER: admin
-      POSTGRES_PASSWORD: admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-admin}
       POSTGRES_DB: securerag
     ports:
-      - "5434:5432"   # 5434 so it doesn't collide with other local Postgres containers
+      - "127.0.0.1:5434:5432"   # 5434 so it doesn't collide with other local Postgres
     volumes:
       - securerag-data:/var/lib/postgresql/data
     healthcheck:
@@ -15,5 +34,114 @@ services:
       interval: 2s
       retries: 30
 
+  # One-shot: schema + RLS policies + app role, corpus ingestion, Langfuse DB.
+  # Runs as the admin role; the API container never gets admin credentials.
+  migrate:
+    image: ${API_IMAGE:-secure-rag:local}
+    build: .
+    restart: "no"
+    depends_on:
+      db: {condition: service_healthy}
+    environment:
+      <<: *app-env
+      ADMIN_DSN: postgresql://admin:${POSTGRES_PASSWORD:-admin}@db:5432/securerag
+    command: >
+      sh -c "python scripts/ensure_database.py langfuse &&
+             python -m secure_rag.cli init-db &&
+             python -m secure_rag.cli ingest"
+
+  api:
+    image: ${API_IMAGE:-secure-rag:local}
+    build: .
+    restart: unless-stopped
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    environment:
+      <<: *app-env
+      APP_DSN: postgresql://rag_app:${RAG_APP_PASSWORD:-rag_app_pw}@db:5432/securerag
+      ADMIN_DSN: ""                      # deliberately empty: least privilege
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      GENERATOR: ${GENERATOR:-groq}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-120b}
+      LLM_PRICE_IN_PER_M: ${LLM_PRICE_IN_PER_M:-0.33}
+      LLM_PRICE_OUT_PER_M: ${LLM_PRICE_OUT_PER_M:-0.71}
+      DEMO_MODE: ${DEMO_MODE:-true}
+      RATE_LIMIT: ${RATE_LIMIT:-20/minute}
+      DEMO_TOKEN_RATE_LIMIT: ${DEMO_TOKEN_RATE_LIMIT:-10/minute}
+      DAILY_TOKEN_BUDGET: ${DAILY_TOKEN_BUDGET:-150000}
+      CACHE_ENABLED: ${CACHE_ENABLED:-true}
+      HNSW_ITERATIVE_SCAN: ${HNSW_ITERATIVE_SCAN:-relaxed_order}
+      LANGFUSE_HOST: ${LANGFUSE_HOST:-http://langfuse:3000}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-pk-lf-secure-rag-local}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-sk-lf-secure-rag-local}
+      TRACE_CONTENT: ${TRACE_CONTENT:-true}
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2).status == 200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      start_period: 90s
+      retries: 5
+
+  langfuse:
+    # Langfuse v2: a single container on top of Postgres. (v3+ also needs
+    # ClickHouse, Redis and S3, which is a lot for a laptop or a small VM.)
+    image: langfuse/langfuse:2
+    restart: unless-stopped
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    environment:
+      DATABASE_URL: postgresql://admin:${POSTGRES_PASSWORD:-admin}@db:5432/langfuse
+      NEXTAUTH_URL: ${LANGFUSE_URL:-http://localhost:3000}
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-change-me-nextauth-secret}
+      SALT: ${LANGFUSE_SALT:-change-me-salt}
+      TELEMETRY_ENABLED: "false"
+      AUTH_DISABLE_SIGNUP: "true"
+      # Headless init: org, project, API keys and a login, created on first start.
+      # (No quotes around these values; Langfuse reads quotes literally.)
+      LANGFUSE_INIT_ORG_ID: secure-rag
+      LANGFUSE_INIT_ORG_NAME: secure-rag
+      LANGFUSE_INIT_PROJECT_ID: secure-rag
+      LANGFUSE_INIT_PROJECT_NAME: secure-rag
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-pk-lf-secure-rag-local}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-sk-lf-secure-rag-local}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:-admin@secure-rag.local}
+      LANGFUSE_INIT_USER_NAME: admin
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-change-me-langfuse}
+    ports:
+      - "127.0.0.1:3000:3000"
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./deploy/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    restart: unless-stopped
+    depends_on: [prometheus]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/secure-rag.json
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3001:3000"
+
 volumes:
   securerag-data:
+  prometheus-data:
+  grafana-data:

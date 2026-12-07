@@ -1,0 +1,8 @@
+# Automatic HTTPS. DOMAIN can be a real domain or <your-ip-with-dashes>.sslip.io
+{$DOMAIN} {
+	encode gzip
+	# Metrics stay private: Prometheus scrapes the API on the internal network.
+	@private path /metrics
+	respond @private 404
+	reverse_proxy api:8000
+}

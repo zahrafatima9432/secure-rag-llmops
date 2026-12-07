@@ -1,0 +1,39 @@
+# Production overrides for a single VM:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+#
+# - The API image comes from GHCR (built by CI) instead of a local build.
+# - The API is no longer published on :8000; Caddy terminates HTTPS on 80/443.
+# - Langfuse, Grafana, Prometheus and Postgres stay on 127.0.0.1: reach them with
+#   an SSH tunnel, e.g.  ssh -L 3000:localhost:3000 -L 3001:localhost:3001 user@vm
+
+services:
+  migrate:
+    image: ${API_IMAGE:-ghcr.io/zahrafatima9432/secure-rag-llmops:latest}
+    pull_policy: always
+
+  api:
+    image: ${API_IMAGE:-ghcr.io/zahrafatima9432/secure-rag-llmops:latest}
+    pull_policy: always
+    # Only on the VM's loopback: reach /metrics or run the load test through
+    # an SSH tunnel (ssh -L 8000:localhost:8000 user@vm). Public traffic goes via Caddy.
+    ports: !override
+      - "127.0.0.1:8000:8000"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      api: {condition: service_healthy}
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env, e.g. 1-2-3-4.sslip.io}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  caddy-data:
+  caddy-config:

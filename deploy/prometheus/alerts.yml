@@ -1,0 +1,34 @@
+# Visible at http://localhost:9090/alerts. Wire an Alertmanager (or Grafana
+# contact point) to get them by email/Slack.
+groups:
+  - name: secure-rag
+    rules:
+      - alert: QueryLatencyP95High
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(secure_rag_http_request_duration_seconds_bucket{route="/query"}[5m]))) > 3
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "/query p95 latency above 3 s for 5 minutes"
+
+      - alert: ErrorRateHigh
+        expr: |
+          sum(rate(secure_rag_http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(secure_rag_http_requests_total[5m])), 1e-9) > 0.05
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "More than 5% of requests are failing"
+
+      - alert: LLMProviderRateLimiting
+        expr: sum(increase(secure_rag_queries_total{outcome="upstream_rate_limited"}[10m])) > 5
+        labels: {severity: warning}
+        annotations:
+          summary: "Groq is rejecting requests (429); the free-tier quota may be exhausted"
+
+      - alert: APIDown
+        expr: up{job="secure-rag"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Prometheus cannot scrape the secure-rag API"
