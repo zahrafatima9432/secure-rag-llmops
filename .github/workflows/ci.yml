@@ -1,0 +1,123 @@
+name: ci
+
+# PR:            lint + tests
+# push to main:  lint + tests -> build image -> push to GHCR -> deploy to the VM
+#                (deploy runs only once the DEPLOY_HOST secret exists)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install "ruff>=0.6"
+      - run: ruff check .
+
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: admin
+          POSTGRES_PASSWORD: admin
+          POSTGRES_DB: securerag
+        ports: ["5434:5432"]
+        options: >-
+          --health-cmd "pg_isready -U admin -d securerag"
+          --health-interval 2s --health-retries 30
+    env:
+      ADMIN_DSN: postgresql://admin:admin@localhost:5434/securerag
+      APP_DSN: postgresql://rag_app:rag_app_pw@localhost:5434/securerag
+      RAG_APP_PASSWORD: rag_app_pw
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: pytest -v
+
+  build:
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,format=short
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          # amd64 for most VMs; add linux/arm64 for an Oracle Ampere VM (slower build).
+          platforms: ${{ vars.IMAGE_PLATFORMS || 'linux/amd64' }}
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+    steps:
+      - run: echo "SHORT_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+      - name: Skip if no server is configured yet
+        if: env.DEPLOY_HOST == ''
+        run: echo "::notice::DEPLOY_HOST secret not set; skipping deploy. See README > Deploy."
+      - name: Pull new image and restart on the VM
+        if: env.DEPLOY_HOST != ''
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            set -euo pipefail
+            cd ~/secure-rag
+            git fetch --quiet origin main && git reset --hard origin/main
+            export API_IMAGE=${{ env.IMAGE }}:sha-${{ env.SHORT_SHA }}
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml pull migrate api
+            docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --no-build --remove-orphans
+            docker image prune -f
+      - name: Smoke test the public URL
+        if: env.DEPLOY_HOST != '' && vars.PUBLIC_URL != ''
+        run: |
+          for i in $(seq 1 30); do
+            if curl -fsS "${{ vars.PUBLIC_URL }}/ready"; then exit 0; fi
+            sleep 10
+          done
+          echo "service did not become ready" && exit 1
