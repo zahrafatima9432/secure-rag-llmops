@@ -9,6 +9,8 @@
   audit-tail [-n N]           show the latest audit rows
   audit-verify                walk the hash chain
   audit-head                  print the chain head hash (anchor it externally)
+  create-key USER [--label L] issue an API key bound to USER (printed once)
+  revoke-key PREFIX           revoke an API key by its prefix
 """
 
 from __future__ import annotations
@@ -46,6 +48,8 @@ def main(argv: list[str] | None = None) -> None:
     tail = sub.add_parser("audit-tail"); tail.add_argument("-n", type=int, default=10)
     sub.add_parser("audit-verify")
     sub.add_parser("audit-head")
+    ck = sub.add_parser("create-key"); ck.add_argument("user"); ck.add_argument("--label")
+    rk = sub.add_parser("revoke-key"); rk.add_argument("prefix")
     args = p.parse_args(argv)
     s = get_settings()
 
@@ -113,6 +117,23 @@ def main(argv: list[str] | None = None) -> None:
         with admin_connect(s) as conn:
             row = conn.execute("SELECT id, hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
         print(f"{row[0]} {row[1]}" if row else "empty")
+
+    elif args.cmd == "create-key":
+        from .apikeys import create_key
+        pr = _principal(s, args.user)
+        with admin_connect(s) as conn:
+            key = create_key(conn, pr, args.label)
+        print(key)
+        print(f"# bound to {pr.user_id} @ {pr.tenant_id} groups={','.join(pr.groups)}; "
+              "store it now, it is not shown again", file=sys.stderr)
+
+    elif args.cmd == "revoke-key":
+        from .apikeys import revoke_key
+        with admin_connect(s) as conn:
+            ok = revoke_key(conn, args.prefix)
+        if not ok:
+            sys.exit(f"no active key with prefix {args.prefix!r}")
+        print(f"revoked {args.prefix}")
 
 
 if __name__ == "__main__":

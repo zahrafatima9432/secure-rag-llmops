@@ -9,12 +9,17 @@ the caller isn't entitled to.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 import psycopg
 
 from .models import Reranker
+
+if TYPE_CHECKING:
+    from .observability import RequestTrace
 
 RRF_K = 60
 
@@ -82,11 +87,23 @@ def retrieve(
     k: int = 5,
     candidates: int = 30,
     reranker: Reranker | None = None,
+    trace: RequestTrace | None = None,
 ) -> list[Hit]:
-    fused = rrf(dense_search(conn, qvec, candidates), lexical_search(conn, question, candidates))
+    def span(name: str):
+        return trace.span(name, parent="retrieve") if trace is not None else nullcontext({})
+
+    with span("retrieve.dense") as m:
+        dense = dense_search(conn, qvec, candidates)
+        m["hits"] = len(dense)
+    with span("retrieve.lexical") as m:
+        lexical = lexical_search(conn, question, candidates)
+        m["hits"] = len(lexical)
+    fused = rrf(dense, lexical)
     if reranker is None or not fused:
         return fused[:k]
     pool = fused[: max(k * 4, 20)]
-    scores = reranker.score(question, [f"{h.title}\n{h.content}" for h in pool])
+    with span("retrieve.rerank") as m:
+        scores = reranker.score(question, [f"{h.title}\n{h.content}" for h in pool])
+        m["candidates"] = len(pool)
     reranked = sorted(zip(pool, scores), key=lambda t: t[1], reverse=True)
     return [Hit(**{**h.__dict__, "score": s}) for h, s in reranked[:k]]

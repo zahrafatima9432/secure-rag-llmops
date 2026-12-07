@@ -56,6 +56,36 @@ class Settings:
     jwt_secret: str | None = field(default_factory=lambda: os.getenv("JWT_SECRET"))
     jwt_ttl_minutes: int = field(default_factory=lambda: int(os.getenv("JWT_TTL_MINUTES", "60")))
 
+    # ---- Operations (LLMOps layer) -------------------------------------------
+    # Public demo: exposes /demo/users and /demo/token so the web UI can act as
+    # any synthetic user from corpus/tenants.yaml. Never enable with real data.
+    demo_mode: bool = field(default_factory=lambda: _bool("DEMO_MODE", False))
+    demo_token_ttl_minutes: int = field(default_factory=lambda: int(os.getenv("DEMO_TOKEN_TTL_MINUTES", "15")))
+
+    # Rate limits (slowapi syntax). Keyed by tenant+user for /query, by IP for /demo/token.
+    rate_limit: str = field(default_factory=lambda: os.getenv("RATE_LIMIT", "20/minute"))
+    demo_token_rate_limit: str = field(default_factory=lambda: os.getenv("DEMO_TOKEN_RATE_LIMIT", "10/minute"))
+    # Service-wide LLM token budget per UTC day; 0 disables. Protects a public
+    # demo from draining the Groq quota.
+    daily_token_budget: int = field(default_factory=lambda: int(os.getenv("DAILY_TOKEN_BUDGET", "0")))
+
+    # Cost accounting, USD per 1M tokens. Defaults are Groq's openai/gpt-oss-120b
+    # list prices as of Dec 2026; check console.groq.com/docs/pricing and override.
+    price_in_per_m: float = field(default_factory=lambda: float(os.getenv("LLM_PRICE_IN_PER_M", "0.33")))
+    price_out_per_m: float = field(default_factory=lambda: float(os.getenv("LLM_PRICE_OUT_PER_M", "0.71")))
+
+    # Tracing. Enabled when both keys are set. LANGFUSE_HOST points at the
+    # self-hosted container (compose) or https://cloud.langfuse.com.
+    langfuse_public_key: str | None = field(default_factory=lambda: os.getenv("LANGFUSE_PUBLIC_KEY") or None)
+    langfuse_secret_key: str | None = field(default_factory=lambda: os.getenv("LANGFUSE_SECRET_KEY") or None)
+    langfuse_host: str = field(default_factory=lambda: os.getenv("LANGFUSE_HOST", "http://localhost:3000"))
+    # Send question/answer text to the tracing backend. Off by default, matching
+    # the audit log's hash-only default; the demo corpus is synthetic so the
+    # compose file turns it on.
+    trace_content: bool = field(default_factory=lambda: _bool("TRACE_CONTENT", False))
+
+    log_level: str = field(default_factory=lambda: os.getenv("LOG_LEVEL", "INFO"))
+
 
 def get_settings() -> Settings:
     return Settings()

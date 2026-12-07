@@ -16,6 +16,7 @@ Ordering is the design:
 from __future__ import annotations
 
 import hashlib
+import time
 import uuid
 from dataclasses import dataclass
 
@@ -25,6 +26,7 @@ from .cache import CachedAnswer, SemanticCache
 from .config import Settings
 from .db import request_scope
 from .models import ContextChunk, Embedder, Generator, Reranker
+from .observability import Generation, RequestTrace, Span, llm_cost_usd
 from .principal import Principal
 from .retrieval import Hit, retrieve
 
@@ -41,6 +43,9 @@ class Answer:
     sources: list[dict]
     cached: bool
     context: list[Hit] | None = None  # populated for evals; never returned by the API
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
 
 
 class RAGService:
@@ -61,11 +66,20 @@ class RAGService:
         self.cache = cache
 
     def answer(self, principal: Principal, question: str, k: int | None = None,
-               *, iterative_scan: str | None = None) -> Answer:
+               *, iterative_scan: str | None = None, trace: RequestTrace | None = None,
+               request_id: str | None = None) -> Answer:
         s = self.settings
         k = k or s.top_k
-        request_id = str(uuid.uuid4())
-        qvec = self.embedder.embed_query(question)
+        request_id = request_id or (trace.request_id if trace else None) or str(uuid.uuid4())
+        if trace is None:  # callers that don't trace (CLI, evals, tests) still get one; it's cheap
+            trace = RequestTrace(request_id, principal.user_id, principal.tenant_id, principal.groups)
+        query_sha = hashlib.sha256(question.encode()).hexdigest()
+        trace.query_sha256 = query_sha
+        if s.trace_content:
+            trace.question = question
+
+        with trace.span("embed", model=type(self.embedder).__name__):
+            qvec = self.embedder.embed_query(question)
         hits: list[Hit] = []
         cached_entry: CachedAnswer | None = None
 
@@ -80,32 +94,61 @@ class RAGService:
             scope = SemanticCache.scope_key(principal, row[0])
 
             if self.cache is not None:
-                cached_entry = self.cache.get(scope, qvec)
+                with trace.span("cache.lookup") as m:
+                    cached_entry = self.cache.get(scope, qvec)
+                    m["hit"] = cached_entry is not None
             if cached_entry is None:
-                hits = retrieve(conn, question, qvec, k=k, candidates=s.candidates, reranker=self.reranker)
+                with trace.span("retrieve", k=k, candidates=s.candidates) as m:
+                    hits = retrieve(conn, question, qvec, k=k, candidates=s.candidates,
+                                    reranker=self.reranker, trace=trace)
+                    m["returned"] = len(hits)
                 chunk_ids = [h.chunk_id for h in hits]
             else:
                 chunk_ids = cached_entry.chunk_ids
 
-            audit_id = conn.execute(
-                "SELECT append_audit(%s, %s, %s, %s, %s)",
-                (
-                    request_id,
-                    hashlib.sha256(question.encode()).hexdigest(),
-                    question if s.audit_store_query else None,
-                    chunk_ids,
-                    cached_entry is not None,
-                ),
-            ).fetchone()[0]
+            with trace.span("audit", chunks=len(chunk_ids)) as m:
+                audit_id = conn.execute(
+                    "SELECT append_audit(%s, %s, %s, %s, %s)",
+                    (
+                        request_id,
+                        query_sha,
+                        question if s.audit_store_query else None,
+                        chunk_ids,
+                        cached_entry is not None,
+                    ),
+                ).fetchone()[0]
+                m["audit_id"] = audit_id
         # ---- committed: audit is durable, connection returned to the pool ----
+        trace.audit_id = audit_id
 
         if cached_entry is not None:
+            trace.cached = True
+            trace.doc_ids = sorted({src["doc_id"] for src in cached_entry.sources})
+            if s.trace_content:
+                trace.answer = cached_entry.answer
             return Answer(request_id, audit_id, cached_entry.answer, cached_entry.sources, True)
 
         context = [ContextChunk(i + 1, h.doc_id, h.title, h.content) for i, h in enumerate(hits)]
-        text = self.generator.generate(question, context)
+        trace.doc_ids = sorted({h.doc_id for h in hits})
+        t0 = time.time()
+        try:
+            gen = self.generator.generate(question, context)
+        finally:
+            trace.spans.append(Span("generate", t0, time.time(), {"model": self.generator.model}))
+        cost = llm_cost_usd(gen.input_tokens, gen.output_tokens, s.price_in_per_m, s.price_out_per_m) \
+            if self.generator.name != "mock" else 0.0
+        trace.generation = Generation(
+            name="generate", model=gen.model, start=t0, end=time.time(),
+            input_tokens=gen.input_tokens, output_tokens=gen.output_tokens, cost_usd=cost,
+            input=question if s.trace_content else {"query_sha256": query_sha, "chunks": len(context)},
+            output=gen.text if s.trace_content else None,
+        )
+        if s.trace_content:
+            trace.answer = gen.text
         sources = [{"n": c.n, "doc_id": c.doc_id, "title": c.title, "chunk_id": h.chunk_id}
                    for c, h in zip(context, hits)]
         if self.cache is not None:
-            self.cache.put(scope, CachedAnswer(question, qvec, text, chunk_ids, sources))
-        return Answer(request_id, audit_id, text, sources, False, context=hits)
+            self.cache.put(scope, CachedAnswer(question, qvec, gen.text, chunk_ids, sources))
+        return Answer(request_id, audit_id, gen.text, sources, False, context=hits,
+                      input_tokens=gen.input_tokens, output_tokens=gen.output_tokens, cost_usd=cost)
+

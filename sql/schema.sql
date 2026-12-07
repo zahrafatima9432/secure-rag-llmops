@@ -274,6 +274,36 @@ CREATE TRIGGER audit_no_truncate BEFORE TRUNCATE ON audit_log
   FOR EACH STATEMENT EXECUTE FUNCTION audit_immutable();
 
 -- ---------------------------------------------------------------------------
+-- API keys: machine clients authenticate with a per-tenant key instead of a JWT
+-- ---------------------------------------------------------------------------
+-- Only the SHA-256 of a key is stored; the plaintext is shown once by
+-- `cli create-key`. Each key is bound to one principal (user, tenant, groups),
+-- so a key can never be used to widen access beyond what that user has. The
+-- app role cannot read this table; it can only call resolve_api_key().
+CREATE TABLE IF NOT EXISTS api_keys (
+  id          bigserial PRIMARY KEY,
+  prefix      text NOT NULL UNIQUE,          -- first chars of the key, for humans
+  key_sha256  text NOT NULL UNIQUE,
+  user_id     text NOT NULL CHECK (user_id ~ '^[a-z0-9_-]{1,64}$'),
+  tenant_id   text NOT NULL REFERENCES tenants(id),
+  groups      text[] NOT NULL CHECK (cardinality(groups) > 0),
+  label       text,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  revoked_at  timestamptz
+);
+ALTER TABLE api_keys ENABLE ROW LEVEL SECURITY;  -- no policies: invisible to rag_app
+
+CREATE OR REPLACE FUNCTION resolve_api_key(p_key_sha256 text)
+RETURNS TABLE (user_id text, tenant_id text, groups text[])
+LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+  SELECT k.user_id, k.tenant_id, k.groups
+  FROM api_keys k
+  WHERE k.key_sha256 = p_key_sha256 AND k.revoked_at IS NULL
+$$;
+
+-- ---------------------------------------------------------------------------
 -- Grants: read-only on the corpus, execute-only on the audit writer
 -- ---------------------------------------------------------------------------
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM rag_app;
@@ -283,4 +313,6 @@ GRANT SELECT ON tenants, documents, chunks TO rag_app;
 
 REVOKE ALL ON FUNCTION append_audit(uuid, text, text, bigint[], boolean) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION append_audit(uuid, text, text, bigint[], boolean) TO rag_app;
+REVOKE ALL ON FUNCTION resolve_api_key(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION resolve_api_key(text) TO rag_app;
 REVOKE ALL ON FUNCTION verify_audit_chain() FROM PUBLIC;

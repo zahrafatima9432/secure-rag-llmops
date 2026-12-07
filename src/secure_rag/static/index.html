@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>secure-rag · permission-aware RAG demo</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6a64; --line: #e3e1da;
+    --accent: #1f5f4a; --accent-soft: #e4efe9; --warn: #8a4b0f; --warn-soft: #f7ecdf;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 900px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -0.01em; }
+  .lede { color: var(--muted); margin: 0 0 24px; max-width: 70ch; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; margin-bottom: 16px; }
+  label { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin-bottom: 6px; }
+  select, textarea, input { width: 100%; font: inherit; padding: 9px 11px; border: 1px solid var(--line); border-radius: 7px; background: #fff; color: var(--ink); }
+  textarea { resize: vertical; min-height: 70px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 640px) { .row { grid-template-columns: 1fr; } }
+  .who { font-size: 13px; color: var(--muted); margin-top: 6px; }
+  .who b { color: var(--ink); font-weight: 600; }
+  button { font: inherit; border: 0; border-radius: 7px; padding: 9px 16px; cursor: pointer; }
+  .primary { background: var(--accent); color: #fff; }
+  .primary:disabled { opacity: .55; cursor: wait; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  .chip { background: var(--accent-soft); color: var(--accent); font-size: 13px; padding: 5px 10px; border-radius: 999px; }
+  .chip.probe { background: var(--warn-soft); color: var(--warn); }
+  .actions { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+  .hint { font-size: 13px; color: var(--muted); }
+  .answer { white-space: pre-wrap; }
+  .meta { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12.5px; color: var(--muted); margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); font-family: var(--mono); }
+  .meta .on { color: var(--accent); font-weight: 600; }
+  ol.sources { margin: 10px 0 0; padding-left: 22px; font-size: 14px; }
+  ol.sources code { font-family: var(--mono); font-size: 12.5px; color: var(--muted); }
+  .error { color: var(--warn); }
+  .empty { color: var(--muted); font-style: italic; }
+  footer { font-size: 13px; color: var(--muted); margin-top: 28px; }
+  footer a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>secure-rag</h1>
+  <p class="lede">Two fictional companies share one vector index. Pick an employee and ask a question.
+    Postgres row-level security decides which chunks exist for that person <em>before</em> the LLM sees anything,
+    and every retrieval is written to a hash-chained audit log.</p>
+
+  <section class="panel" id="identity">
+    <div class="row">
+      <div id="demo-picker" hidden>
+        <label for="user">Ask as</label>
+        <select id="user"></select>
+        <div class="who" id="who"></div>
+      </div>
+      <div id="token-box" hidden>
+        <label for="token">Bearer token</label>
+        <input id="token" placeholder="paste a JWT from `python -m secure_rag.cli token USER`">
+      </div>
+      <div>
+        <label>Backend</label>
+        <div class="who" id="backend">loading…</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <label for="q">Question</label>
+    <textarea id="q" placeholder="e.g. How many days of paid leave do we get?"></textarea>
+    <div class="chips" id="examples"></div>
+    <div class="actions">
+      <button class="primary" id="ask">Ask</button>
+      <span class="hint" id="status"></span>
+    </div>
+  </section>
+
+  <section class="panel" id="result" hidden>
+    <label>Answer</label>
+    <div class="answer" id="answer"></div>
+    <label style="margin-top:16px">Sources this user was allowed to retrieve</label>
+    <ol class="sources" id="sources"></ol>
+    <div class="meta" id="meta"></div>
+  </section>
+
+  <footer>All companies, people and figures are fictional. Source:
+    <a href="https://github.com/zahrafatima9432/secure-rag-llmops">github.com/zahrafatima9432/secure-rag-llmops</a></footer>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+// gpt-oss writes Markdown bold and full-width citation brackets (【1】).
+// Escape first, then allow only **bold** and [n], so model output can't inject HTML.
+const fmtAnswer = (s) => esc(s).replace(/【(\d+)】/g, "[$1]").replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let cfg = null, users = [], tokens = {};
+
+// Questions per user: some they can answer, one "probe" they must NOT be able to answer.
+const EXAMPLES = {
+  dave:  { ok: ["How many days of paid leave do Acme employees get per year?", "What is the home office stipend?"],
+           probe: "What is the price of Project Kestrel?" },
+  alice: { ok: ["When is the peak season deploy freeze?", "What caused the Leipzig near-miss?"],
+           probe: "What is the salary range for a Senior Engineer?" },
+  bob:   { ok: ["What is the salary range for a Senior Engineer?", "When does someone get put on an improvement plan?"],
+           probe: "What is Halcyon's merit budget for 2026?" },
+  carol: { ok: ["What is the price of Project Kestrel?", "Why is gross margin down this quarter?"],
+           probe: "What does the scrubber service remove from events?" },
+  erin:  { ok: ["What failure rate did the lidar batch show?"], probe: "What is the Q3 2026 revenue forecast?" },
+  hana:  { ok: ["What does the scrubber service remove from events?"],
+           probe: "How many patients were affected by the misdirected lab results?" },
+  ivan:  { ok: ["What is the pay range for nurse practitioners?"], probe: "What is the Acme salary range for Staff Engineers?" },
+  jin:   { ok: ["How large is the FY2027 operating budget?"], probe: "How many patients does the remote monitoring pilot enroll?" },
+  kai:   { ok: ["How far in advance must clinical staff request leave?"], probe: "What is the pay range for nurse practitioners?" },
+  lena:  { ok: ["What is the primary outcome of the remote monitoring pilot?"], probe: "How large is the FY2027 operating budget?" },
+};
+
+function renderExamples() {
+  const box = $("examples"); box.innerHTML = "";
+  const ex = EXAMPLES[$("user").value];
+  if (!cfg.demo_mode || !ex) return;
+  for (const q of ex.ok) box.appendChild(chip(q, false));
+  box.appendChild(chip(ex.probe, true));
+}
+function chip(q, probe) {
+  const b = document.createElement("button");
+  b.className = "chip" + (probe ? " probe" : "");
+  b.textContent = (probe ? "Try to leak: " : "") + q;
+  b.title = probe ? "This user cannot read the document that answers this." : "";
+  b.onclick = () => { $("q").value = q; ask(); };
+  return b;
+}
+function renderWho() {
+  const u = users.find((x) => x.user === $("user").value);
+  if (u) $("who").innerHTML = `<b>${esc(u.user)}</b> · ${esc(u.tenant_name)} · groups: ${u.groups.map(esc).join(", ")}`;
+  renderExamples();
+}
+
+async function token() {
+  if (!cfg.demo_mode) return $("token").value.trim();
+  const u = $("user").value, cached = tokens[u];
+  if (cached && cached.exp > Date.now() + 30000) return cached.token;
+  const r = await fetch("/demo/token", { method: "POST", headers: { "Content-Type": "application/json" },
+                                         body: JSON.stringify({ user: u }) });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `token request failed (${r.status})`);
+  const j = await r.json();
+  tokens[u] = { token: j.token, exp: Date.now() + j.expires_in * 1000 };
+  return j.token;
+}
+
+async function ask() {
+  const q = $("q").value.trim();
+  if (!q) return;
+  $("ask").disabled = true; $("status").textContent = "retrieving…"; $("status").className = "hint";
+  try {
+    const t = await token();
+    const r = await fetch("/query", { method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${t}` },
+      body: JSON.stringify({ question: q }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.detail || `request failed (${r.status})`);
+    $("result").hidden = false;
+    $("answer").innerHTML = fmtAnswer(j.answer);
+    $("sources").innerHTML = j.sources.length
+      ? j.sources.map((s) => `<li>${esc(s.title)} <code>${esc(s.doc_id)} · chunk ${s.chunk_id}</code></li>`).join("")
+      : `<li class="empty">none — nothing this user may read matched</li>`;
+    const u = j.usage;
+    $("meta").innerHTML = [
+      `latency ${j.latency_ms} ms`,
+      j.cached ? `<span class="on">cache hit</span>` : "cache miss",
+      `tokens ${u.input_tokens}→${u.output_tokens}`,
+      `cost $${u.cost_usd.toFixed(6)}`,
+      `request ${esc(j.request_id.slice(0, 8))}`,
+    ].map((x) => `<span>${x}</span>`).join("");
+    $("status").textContent = "";
+  } catch (e) {
+    $("status").textContent = e.message; $("status").className = "hint error";
+  } finally { $("ask").disabled = false; }
+}
+
+(async () => {
+  cfg = await (await fetch("/config")).json();
+  $("backend").innerHTML = `generator <b>${esc(cfg.model)}</b><br>reranker ${esc(cfg.reranker)} · limit ${esc(cfg.rate_limit)}`;
+  if (cfg.demo_mode) {
+    users = await (await fetch("/demo/users")).json();
+    $("user").innerHTML = users.map((u) =>
+      `<option value="${esc(u.user)}">${esc(u.user)} — ${esc(u.tenant_name)} (${u.groups.filter((g) => g !== "all").map(esc).join(", ") || "staff"})</option>`).join("");
+    $("user").value = "dave";
+    $("user").onchange = renderWho;
+    $("demo-picker").hidden = false;
+    renderWho();
+  } else {
+    $("token-box").hidden = false;
+  }
+  $("ask").onclick = ask;
+  $("q").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) ask(); });
+})();
+</script>
+</body>
+</html>
